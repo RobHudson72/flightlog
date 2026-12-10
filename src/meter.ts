@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { z } from 'zod';
 
 // flightlog-meter: measures a ticket's tokens and session time from the
@@ -224,10 +225,36 @@ function countFields(t: Totals): Record<string, number> {
   };
 }
 
-function measureFile(kind: string, id: string, file: string): FileMeasure {
-  const lines = fs.readFileSync(file, 'utf8').split('\n');
-  if (lines[lines.length - 1] === '') lines.pop();
+/** Matches UTF-8 split('\n'), dropping only its final empty element. */
+export function* readLinesSync(file: string, chunkSize = 64 * 1024): Generator<string> {
+  if (!Number.isSafeInteger(chunkSize) || chunkSize < 1) {
+    throw new RangeError('chunkSize must be a positive safe integer');
+  }
+  const buffer = Buffer.alloc(chunkSize);
+  const decoder = new StringDecoder('utf8');
+  const fd = fs.openSync(file, 'r');
+  let partial = '';
+  try {
+    let bytesRead: number;
+    while ((bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null)) !== 0) {
+      const text = decoder.write(buffer.subarray(0, bytesRead));
+      let start = 0;
+      let end: number;
+      while ((end = text.indexOf('\n', start)) !== -1) {
+        yield partial + text.slice(start, end);
+        partial = '';
+        start = end + 1;
+      }
+      partial += text.slice(start);
+    }
+    partial += decoder.end();
+    if (partial !== '') yield partial;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
+function measureFile(kind: string, id: string, file: string, chunkSize?: number): FileMeasure {
   const refusals: Refusal[] = [];
   const pairStates = new Map<string, PairState>();
   const models = new Set<string>();
@@ -243,8 +270,7 @@ function measureFile(kind: string, id: string, file: string): FileMeasure {
     if (last === undefined || ms > last.ms) last = { ms, text };
   };
 
-  lines.forEach((raw, index) => {
-    const lineNo = index + 1;
+  const readLine = (raw: string, lineNo: number): void => {
     const parsed = parseLine(raw);
     if (parsed.kind === 'refused') {
       readTime(parsed.timestamp);
@@ -275,7 +301,9 @@ function measureFile(kind: string, id: string, file: string): FileMeasure {
     }
     prev.usage = parsed.usage;
     prev.line = lineNo;
-  });
+  };
+  let lineNo = 0;
+  for (const raw of readLinesSync(file, chunkSize)) readLine(raw, ++lineNo);
 
   const pairs = new Map<string, { usage: Usage; line: number }>();
   const refusedPairs = new Set<string>();
@@ -417,7 +445,7 @@ interface MeterResult {
   stderr: string;
 }
 
-export function runMeter(argv: string[]): MeterResult {
+export function runMeter(argv: string[], chunkSize?: number): MeterResult {
   const args = parseArgs(argv);
   if ('error' in args) {
     return { exitCode: 2, stdout: '', stderr: `flightlog-meter: ${args.error}\n${USAGE}` };
@@ -433,7 +461,7 @@ export function runMeter(argv: string[]): MeterResult {
     } else if (files.length > 1) {
       unmeasured.push({ kind: want.kind, id: want.id, reason: 'ambiguous', paths: files });
     } else {
-      measures.push(measureFile(want.kind, want.id, files[0]));
+      measures.push(measureFile(want.kind, want.id, files[0], chunkSize));
     }
   }
 

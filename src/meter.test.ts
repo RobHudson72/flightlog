@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { runMeter } from './meter.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { readLinesSync, runMeter } from './meter.js';
 
 // Expected values below are summed by hand from the constants the fixture
 // files under src/__fixtures__/meter/ were written with. They are never
@@ -108,6 +108,72 @@ function expectCounts(e: Entry, x: U, responses: number): void {
   expect(e.tokens_including_cache_reads).toBe(incl(x));
   expect(e.responses).toBe(responses);
 }
+
+describe('the line reader', () => {
+  const cases = [
+    ['trailing newline', 'first\nsecond\n'],
+    ['no trailing newline', 'first\nsecond'],
+    ['empty file', ''],
+    ['only newline', '\n'],
+    ['multiple empty lines', '\n\n\n'],
+    ['long line', 'long'.repeat(40) + '\nlast'],
+    ['CRLF', 'first\r\nsecond\r\n'],
+  ];
+  for (const chunkSize of [1, 2, 3, 7]) {
+    for (const [label, contents] of cases) {
+      it(`matches split for ${label} at ${chunkSize} bytes`, () => {
+        const file = path.join(projects, 'line-reader.txt');
+        fs.writeFileSync(file, contents);
+        const expected = fs.readFileSync(file, 'utf8').split('\n');
+        if (expected[expected.length - 1] === '') expected.pop();
+        expect([...readLinesSync(file, chunkSize)]).toEqual(expected);
+      });
+    }
+    for (let offset = 0; offset < chunkSize; offset += 1) {
+      it(`preserves multibyte UTF-8 at offset ${offset} with ${chunkSize} bytes`, () => {
+        const file = path.join(projects, 'line-reader.txt');
+        const prefix = 'x'.repeat(offset);
+        for (const character of ['é', '😀']) {
+          // Each character starts at every possible byte offset in a chunk.
+          fs.writeFileSync(file, `${prefix}${character}\n${character}`);
+          const expected = fs.readFileSync(file, 'utf8').split('\n');
+          if (expected[expected.length - 1] === '') expected.pop();
+          expect([...readLinesSync(file, chunkSize)]).toEqual(expected);
+        }
+      });
+    }
+  }
+  it('streams multibyte JSONL through one-byte reads', () => {
+    const file = path.join(projects, 'proj-a', 'stream-boundary.jsonl');
+    fs.writeFileSync(file, '{"type":"user","message":"é😀"}\n{"type":"user"}\n');
+    const argv = ['--projects', projects, '--session', 'stream-boundary'];
+    const expected = runMeter(argv);
+    const reads = vi.spyOn(fs, 'readSync');
+    try {
+      expect(runMeter(argv, 1)).toEqual(expected);
+      expect(reads).toHaveBeenCalled();
+      for (const call of reads.mock.calls) expect(call[3]).toBe(1);
+    } finally {
+      reads.mockRestore();
+    }
+  });
+  it('flushes an incomplete UTF-8 tail and reports its refused line', () => {
+    const file = path.join(projects, 'proj-a', 'incomplete-tail.jsonl');
+    fs.writeFileSync(file, Buffer.concat([
+      Buffer.from('{"type":"user"}\n'), Buffer.from([0xe2, 0x82]),
+    ]));
+    const expected = fs.readFileSync(file, 'utf8').split('\n');
+    expect(expected).toEqual(['{"type":"user"}', '�']);
+    expect([...readLinesSync(file, 1)]).toEqual(expected);
+    const argv = ['--projects', projects, '--session', 'incomplete-tail'];
+    const result = runMeter(argv, 1);
+    expect(result).toEqual(runMeter(argv));
+    expect(result.exitCode).toBe(4);
+    const doc = JSON.parse(result.stdout) as Doc;
+    expect(doc.refusals).toEqual([{ file, line: 2, reason: 'invalid-json' }]);
+    expect(doc.ids[0].lines_other).toBe(1);
+  });
+});
 
 describe('flightlog-meter', () => {
   describe('one main session, responses over 1, 2 and 5 lines', () => {
