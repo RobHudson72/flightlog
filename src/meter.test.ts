@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { readLinesSync, runMeter } from './meter.js';
 
 // Expected values below are summed by hand from the constants the fixture
@@ -143,9 +143,35 @@ describe('the line reader', () => {
       });
     }
   }
-  it('measures the same fixture at one byte and the default chunk size', () => {
-    const argv = ['--projects', projects, '--session', 's-main'];
-    expect(runMeter(argv, 1)).toEqual(runMeter(argv));
+  it('streams multibyte JSONL through one-byte reads', () => {
+    const file = path.join(projects, 'proj-a', 'stream-boundary.jsonl');
+    fs.writeFileSync(file, '{"type":"user","message":"é😀"}\n{"type":"user"}\n');
+    const argv = ['--projects', projects, '--session', 'stream-boundary'];
+    const expected = runMeter(argv);
+    const reads = vi.spyOn(fs, 'readSync');
+    try {
+      expect(runMeter(argv, 1)).toEqual(expected);
+      expect(reads).toHaveBeenCalled();
+      for (const call of reads.mock.calls) expect(call[3]).toBe(1);
+    } finally {
+      reads.mockRestore();
+    }
+  });
+  it('flushes an incomplete UTF-8 tail and reports its refused line', () => {
+    const file = path.join(projects, 'proj-a', 'incomplete-tail.jsonl');
+    fs.writeFileSync(file, Buffer.concat([
+      Buffer.from('{"type":"user"}\n'), Buffer.from([0xe2, 0x82]),
+    ]));
+    const expected = fs.readFileSync(file, 'utf8').split('\n');
+    expect(expected).toEqual(['{"type":"user"}', '�']);
+    expect([...readLinesSync(file, 1)]).toEqual(expected);
+    const argv = ['--projects', projects, '--session', 'incomplete-tail'];
+    const result = runMeter(argv, 1);
+    expect(result).toEqual(runMeter(argv));
+    expect(result.exitCode).toBe(4);
+    const doc = JSON.parse(result.stdout) as Doc;
+    expect(doc.refusals).toEqual([{ file, line: 2, reason: 'invalid-json' }]);
+    expect(doc.ids[0].lines_other).toBe(1);
   });
 });
 
