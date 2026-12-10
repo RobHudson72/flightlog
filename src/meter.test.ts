@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { runMeter } from './meter.js';
+import { readLinesSync, runMeter } from './meter.js';
 
 // Expected values below are summed by hand from the constants the fixture
 // files under src/__fixtures__/meter/ were written with. They are never
@@ -108,6 +108,46 @@ function expectCounts(e: Entry, x: U, responses: number): void {
   expect(e.tokens_including_cache_reads).toBe(incl(x));
   expect(e.responses).toBe(responses);
 }
+
+describe('the line reader', () => {
+  const cases = [
+    ['trailing newline', 'first\nsecond\n'],
+    ['no trailing newline', 'first\nsecond'],
+    ['empty file', ''],
+    ['only newline', '\n'],
+    ['multiple empty lines', '\n\n\n'],
+    ['long line', 'long'.repeat(40) + '\nlast'],
+    ['CRLF', 'first\r\nsecond\r\n'],
+  ];
+  for (const chunkSize of [1, 2, 3, 7]) {
+    for (const [label, contents] of cases) {
+      it(`matches split for ${label} at ${chunkSize} bytes`, () => {
+        const file = path.join(projects, 'line-reader.txt');
+        fs.writeFileSync(file, contents);
+        const expected = fs.readFileSync(file, 'utf8').split('\n');
+        if (expected[expected.length - 1] === '') expected.pop();
+        expect([...readLinesSync(file, chunkSize)]).toEqual(expected);
+      });
+    }
+    for (let offset = 0; offset < chunkSize; offset += 1) {
+      it(`preserves multibyte UTF-8 at offset ${offset} with ${chunkSize} bytes`, () => {
+        const file = path.join(projects, 'line-reader.txt');
+        const prefix = 'x'.repeat(offset);
+        for (const character of ['é', '😀']) {
+          // Each character starts at every possible byte offset in a chunk.
+          fs.writeFileSync(file, `${prefix}${character}\n${character}`);
+          const expected = fs.readFileSync(file, 'utf8').split('\n');
+          if (expected[expected.length - 1] === '') expected.pop();
+          expect([...readLinesSync(file, chunkSize)]).toEqual(expected);
+        }
+      });
+    }
+  }
+  it('measures the same fixture at one byte and the default chunk size', () => {
+    const argv = ['--projects', projects, '--session', 's-main'];
+    expect(runMeter(argv, 1)).toEqual(runMeter(argv));
+  });
+});
 
 describe('flightlog-meter', () => {
   describe('one main session, responses over 1, 2 and 5 lines', () => {
