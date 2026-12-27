@@ -10,6 +10,7 @@ import {
   resetDatabase,
 } from './db.js';
 import { ingestAll, triggerIngest, getProgress } from './ingest.js';
+import { getIndexerRole } from './indexer-lock.js';
 import type {
   SearchFilters,
   SearchResult,
@@ -260,12 +261,15 @@ export async function handleDeleteSessions(params: {
 
 export async function handleIngestStatus() {
   try {
-    const progress = getProgress();
+    const role = getIndexerRole();
+    const progress = role === 'reader' ? { ...getProgress(), watcher_active: false } : getProgress();
     const db = getDb();
     const dbStatus = getIngestStatus(db);
 
     let statusMessage: string;
-    if (progress.status === 'running') {
+    if (role === 'reader') {
+      statusMessage = `Reader: another flightlog copy indexes; this copy only reads. ${dbStatus.files_tracked} files tracked, ${dbStatus.total_lines_ingested} total lines ingested.`;
+    } else if (progress.status === 'running') {
       statusMessage = `Ingestion in progress: ${progress.files_ingested}/${progress.total_files} files (${progress.percent_complete}%).${progress.current_file ? ` Currently processing: ${progress.current_file}` : ''}`;
     } else if (progress.queue_depth > 0) {
       statusMessage = `${progress.queue_depth} file(s) queued for ingestion.${progress.oldest_queued_since ? ` Oldest pending since: ${progress.oldest_queued_since}` : ''}`;
@@ -277,6 +281,7 @@ export async function handleIngestStatus() {
 
     return ok({
       message: statusMessage,
+      role,
       progress,
       // The per-file list is thousands of rows on a fleet box (a 2 MB tool
       // result); keep the aggregates and only the most recently ingested files.

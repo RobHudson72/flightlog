@@ -26,7 +26,7 @@ import type {
 
 type RowData = Record<string, unknown>;
 
-function getDbPath(): string {
+export function getDbPath(): string {
   const envPath = process.env['FLIGHTLOG_DB_PATH'];
   if (envPath) return envPath;
   const dir = path.join(os.homedir(), '.flightlog');

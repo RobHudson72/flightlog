@@ -19,6 +19,9 @@ import {
 import { ingestAll } from './ingest.js';
 import { startWatcherWithRetry } from './watcher.js';
 import { isSyncConfigured, startBackgroundSync } from './sync.js';
+import { startIndexerElection } from './indexer-lock.js';
+import { getDbPath } from './db.js';
+import path from 'node:path';
 
 const INGEST_INTERVAL_MS = 5_000;
 
@@ -157,29 +160,41 @@ const transport = new StdioServerTransport();
 await server.connect(transport);
 process.stderr.write('flightlog MCP server running\n');
 
-// Ingest on startup (full scan to catch anything missed while server was down).
-await tryIngest();
+// One copy indexes (holds the lock on indexer-lock.db); every other copy only
+// reads, and re-checks every 30 s so it can take over when the indexer goes.
+async function startIndexing(): Promise<void> {
+  // Ingest on startup (full scan to catch anything missed while server was down).
+  await tryIngest();
 
-// Start file watcher for realtime ingestion. If the first attempt fails
-// (a fleet-wide relaunch can push the initial scan past its timeout), poll
-// every 5 s ONLY until a background retry brings the watcher up.
-let pollTimer: ReturnType<typeof setInterval> | null = null;
-const watcherStarted = await startWatcherWithRetry(undefined, () => {
-  if (pollTimer) {
-    clearInterval(pollTimer);
-    pollTimer = null;
+  // Start file watcher for realtime ingestion. If the first attempt fails
+  // (a fleet-wide relaunch can push the initial scan past its timeout), poll
+  // every 5 s ONLY until a background retry brings the watcher up.
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  const watcherStarted = await startWatcherWithRetry(undefined, () => {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  });
+  if (watcherStarted) {
+    process.stderr.write('flightlog: file watcher active (realtime ingestion)\n');
+  } else {
+    process.stderr.write('flightlog: file watcher failed, polling every 5s until a retry succeeds\n');
+    pollTimer = setInterval(tryIngest, INGEST_INTERVAL_MS);
   }
-});
-if (watcherStarted) {
-  process.stderr.write('flightlog: file watcher active (realtime ingestion)\n');
-} else {
-  process.stderr.write('flightlog: file watcher failed, polling every 5s until a retry succeeds\n');
-  pollTimer = setInterval(tryIngest, INGEST_INTERVAL_MS);
+
+  // Start background sync if configured.
+  if (isSyncConfigured()) {
+    const { getDb } = await import('./db.js');
+    startBackgroundSync(getDb());
+    process.stderr.write('flightlog: PostgreSQL sync enabled\n');
+  }
 }
 
-// Start background sync if configured.
-if (isSyncConfigured()) {
-  const { getDb } = await import('./db.js');
-  startBackgroundSync(getDb());
-  process.stderr.write('flightlog: PostgreSQL sync enabled\n');
-}
+await startIndexerElection({
+  dir: path.dirname(getDbPath()),
+  onIndexer: () => {
+    process.stderr.write('flightlog: this copy is the indexer\n');
+    return startIndexing();
+  },
+});
