@@ -20,8 +20,9 @@ const builtModule = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 // better-sqlite3 (timeout 0), runs BEGIN EXCLUSIVE, reports, and holds.
 const HOLDER_SCRIPT = `
 const Database = require(process.argv[2]);
-const db = new Database(require('node:path').join(process.argv[3], 'indexer-lock.db'), { timeout: 0 });
-db.exec('BEGIN EXCLUSIVE');
+// Keep the handle reachable: a local const gets garbage collected, which closes it and frees the lock.
+globalThis.db = new Database(require('node:path').join(process.argv[3], 'indexer-lock.db'), { timeout: 0 });
+globalThis.db.exec('BEGIN EXCLUSIVE');
 process.stdout.write('locked\\n');
 setInterval(() => {}, 1000);
 `;
